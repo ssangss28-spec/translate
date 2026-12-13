@@ -258,6 +258,9 @@
       transition: opacity 0.25s;
       z-index: 60;
       white-space: nowrap;
+      max-width: 90vw;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .toast.show { opacity: 1; }
   </style>
@@ -353,6 +356,7 @@
     let micStream = null;
     let scriptProcessor = null;
     let isSessionActive = false;
+    let isSetupComplete = false;
     let isModelSpeaking = false;
     let isMutedByUser = false;
     let nextPlayTime = 0;
@@ -375,7 +379,7 @@
       const el = document.getElementById("toast");
       el.textContent = msg;
       el.classList.add("show");
-      setTimeout(() => el.classList.remove("show"), 2600);
+      setTimeout(() => el.classList.remove("show"), 3200);
     }
 
     function updateStatus(mode, text) {
@@ -488,7 +492,7 @@ ${customGlossary}`;
 
     // 5. 실시간 자막 카드 렌더링
     function appendTranscript(textChunk) {
-      if (!textChunk.trim() && !currentCardTextEl) return;
+      if (!textChunk || (!textChunk.trim() && !currentCardTextEl)) return;
       emptyState.style.display = "none";
 
       if (!currentCardTextEl) {
@@ -538,21 +542,23 @@ ${customGlossary}`;
         });
 
         const wsUrl =
-          `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey)}`;
+          `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey)}`;
         ws = new WebSocket(wsUrl);
 
         ws.onopen = () => {
+          isSetupComplete = false;
           const setupMsg = {
             setup: {
-              model: "models/gemini-2.0-flash-exp",
+              model: "models/gemini-4-live",
               generationConfig: {
-                responseModalities: ["AUDIO", "TEXT"],
+                responseModalities: ["AUDIO"],
                 speechConfig: {
                   voiceConfig: {
                     prebuiltVoiceConfig: { voiceName: "Aoede" }
                   }
                 }
               },
+              outputAudioTranscription: {},
               systemInstruction: {
                 parts: [{ text: buildSystemPrompt() }]
               }
@@ -560,22 +566,22 @@ ${customGlossary}`;
           };
           ws.send(JSON.stringify(setupMsg));
 
-          // 마이크 오디오 캡처 및 16kHz PCM 스트리밍 시작
+          // 마이크 오디오 캡처 준비 (setupComplete 이후 전송 시작)
           const sourceNode = audioCtx.createMediaStreamSource(micStream);
           scriptProcessor = audioCtx.createScriptProcessor(4096, 1, 1);
 
           scriptProcessor.onaudioprocess = (e) => {
-            if (!isSessionActive || isModelSpeaking || isMutedByUser) return;
+            if (!isSessionActive || !isSetupComplete || isModelSpeaking || isMutedByUser) return;
             if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
             const inputFloat32 = e.inputBuffer.getChannelData(0);
             const pcmBuffer = downsampleAndConvertToPCM16(inputFloat32, audioCtx.sampleRate, 16000);
             ws.send(JSON.stringify({
               realtimeInput: {
-                mediaChunks: [{
+                audio: {
                   mimeType: "audio/pcm;rate=16000",
                   data: arrayBufferToBase64(pcmBuffer)
-                }]
+                }
               }
             }));
           };
@@ -590,19 +596,29 @@ ${customGlossary}`;
           btnMute.style.display = "flex";
           btnMute.classList.remove("active-mute");
           btnMute.textContent = "🔇 잠시 음소거";
-          updateStatus("listening", "듣는 중... (한국어 / 폴란드어)");
         };
 
         ws.onmessage = async (event) => {
           try {
             const rawText = event.data instanceof Blob ? await event.data.text() : event.data;
             const data = JSON.parse(rawText);
+
+            if (data.setupComplete) {
+              isSetupComplete = true;
+              updateStatus("listening", "듣는 중... (한국어 / 폴란드어)");
+              return;
+            }
+
             const serverContent = data.serverContent;
             if (!serverContent) return;
 
+            if (serverContent.outputTranscription && serverContent.outputTranscription.text) {
+              appendTranscript(serverContent.outputTranscription.text);
+            }
+
             if (serverContent.modelTurn && Array.isArray(serverContent.modelTurn.parts)) {
               for (const part of serverContent.modelTurn.parts) {
-                if (part.text) {
+                if (part.text && !serverContent.outputTranscription) {
                   appendTranscript(part.text);
                 }
                 if (part.inlineData && part.inlineData.mimeType?.startsWith("audio/pcm")) {
@@ -623,9 +639,10 @@ ${customGlossary}`;
           stopSession("연결 오류가 발생했습니다. API Key 또는 네트워크를 확인해 주세요.");
         };
 
-        ws.onclose = () => {
+        ws.onclose = (event) => {
           if (isSessionActive) {
-            stopSession("통역 세션이 종료되었습니다.");
+            const detail = event.reason ? ` (${event.code}: ${event.reason})` : ` (코드: ${event.code})`;
+            stopSession("통역 세션이 종료되었습니다." + detail);
           }
         };
       } catch (err) {
@@ -635,6 +652,7 @@ ${customGlossary}`;
 
     function stopSession(errorMsg) {
       isSessionActive = false;
+      isSetupComplete = false;
       isModelSpeaking = false;
       currentCardTextEl = null;
       clearTimeout(speakingResetTimer);
