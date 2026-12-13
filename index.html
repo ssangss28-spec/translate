@@ -78,10 +78,17 @@
       font-weight: 600;
       display: flex;
       align-items: center;
+      justify-content: space-between;
       gap: 10px;
       background: #e2e8f0;
       color: #334155;
       transition: background 0.2s, color 0.2s;
+    }
+    .status-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
     }
     .status-bar.listening { background: var(--success-bg); color: var(--success-text); }
     .status-bar.speaking  { background: var(--warn-bg); color: var(--warn-text); }
@@ -101,6 +108,29 @@
       0% { transform: scale(0.9); opacity: 1; }
       50% { transform: scale(1.35); opacity: 0.45; }
       100% { transform: scale(0.9); opacity: 1; }
+    }
+
+    /* Mic Level Meter */
+    .mic-meter-wrap {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .mic-meter-wrap.active { display: flex; }
+    .mic-meter-track {
+      width: 56px;
+      height: 8px;
+      background: rgba(0,0,0,0.12);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .mic-meter-fill {
+      height: 100%;
+      width: 0%;
+      background: #16a34a;
+      border-radius: 999px;
+      transition: width 0.08s linear;
     }
 
     /* Transcript Feed */
@@ -129,6 +159,10 @@
       padding: 14px 16px;
       box-shadow: 0 1px 3px rgba(0,0,0,0.04);
     }
+    .card.input-card {
+      background: #f8fafc;
+      border-style: dashed;
+    }
     .card-meta {
       display: flex;
       justify-content: space-between;
@@ -139,6 +173,9 @@
       font-weight: 700;
       color: var(--primary);
     }
+    .card.input-card .card-tag {
+      color: #475569;
+    }
     .card-time { color: var(--muted); }
     .card-text {
       font-size: 17px;
@@ -146,6 +183,10 @@
       font-weight: 500;
       word-break: keep-all;
       white-space: pre-wrap;
+    }
+    .card.input-card .card-text {
+      font-size: 14px;
+      color: #475569;
     }
 
     /* Bottom Controls */
@@ -277,8 +318,16 @@
   </header>
 
   <div class="status-bar" id="statusBar">
-    <span class="pulse-dot"></span>
-    <span id="statusText">대기 중 (시작 버튼을 누르세요)</span>
+    <div class="status-left">
+      <span class="pulse-dot"></span>
+      <span id="statusText">대기 중 (시작 버튼을 누르세요)</span>
+    </div>
+    <div class="mic-meter-wrap" id="micMeterWrap" title="마이크 입력 감도">
+      <span>🎙️</span>
+      <div class="mic-meter-track">
+        <div class="mic-meter-fill" id="micMeterFill"></div>
+      </div>
+    </div>
   </div>
 
   <main id="transcriptFeed">
@@ -355,18 +404,22 @@
     let audioCtx = null;
     let micStream = null;
     let scriptProcessor = null;
+    let silentGain = null;
     let isSessionActive = false;
     let isSetupComplete = false;
     let isModelSpeaking = false;
     let isMutedByUser = false;
     let nextPlayTime = 0;
     let speakingResetTimer = null;
-    let currentCardTextEl = null;
+    let currentOutCardTextEl = null;
+    let currentInCardTextEl = null;
     const transcripts = [];
 
     // DOM Elements
     const statusBar = document.getElementById("statusBar");
     const statusText = document.getElementById("statusText");
+    const micMeterWrap = document.getElementById("micMeterWrap");
+    const micMeterFill = document.getElementById("micMeterFill");
     const feed = document.getElementById("transcriptFeed");
     const emptyState = document.getElementById("emptyState");
     const btnToggle = document.getElementById("btnToggle");
@@ -379,7 +432,7 @@
       const el = document.getElementById("toast");
       el.textContent = msg;
       el.classList.add("show");
-      setTimeout(() => el.classList.remove("show"), 3200);
+      setTimeout(() => el.classList.remove("show"), 3500);
     }
 
     function updateStatus(mode, text) {
@@ -476,7 +529,6 @@ ${customGlossary}`;
       source.start(nextPlayTime);
       nextPlayTime += audioBuffer.duration;
 
-      // 모델 발화 중 마이크 전송 일시 차단
       isModelSpeaking = true;
       updateStatus("speaking", "통역 음성 출력 중... (마이크 일시 차단)");
 
@@ -490,29 +542,38 @@ ${customGlossary}`;
       }, remainingMs);
     }
 
-    // 5. 실시간 자막 카드 렌더링
-    function appendTranscript(textChunk) {
-      if (!textChunk || (!textChunk.trim() && !currentCardTextEl)) return;
+    // 5. 실시간 자막 카드 렌더링 (원문 + 통역문)
+    function appendTranscript(type, textChunk) {
+      if (!textChunk) return;
+      const isInput = type === "input";
+      let targetEl = isInput ? currentInCardTextEl : currentOutCardTextEl;
+      if (!textChunk.trim() && !targetEl) return;
+
       emptyState.style.display = "none";
 
-      if (!currentCardTextEl) {
+      if (!targetEl) {
         const now = new Date();
         const timeStr = now.toTimeString().slice(0, 8);
         const card = document.createElement("div");
-        card.className = "card";
+        card.className = isInput ? "card input-card" : "card";
         card.innerHTML = `
           <div class="card-meta">
-            <span class="card-tag">통역 자막</span>
+            <span class="card-tag">${isInput ? "🎙️ 내 음성 인식" : "🌐 통역 자막"}</span>
             <span class="card-time">${timeStr}</span>
           </div>
           <div class="card-text"></div>
         `;
         feed.appendChild(card);
-        currentCardTextEl = card.querySelector(".card-text");
-        currentCardTextEl.textContent = textChunk.trimStart();
-        transcripts.push({ time: timeStr, el: currentCardTextEl });
+        targetEl = card.querySelector(".card-text");
+        targetEl.textContent = textChunk.trimStart();
+        if (isInput) {
+          currentInCardTextEl = targetEl;
+        } else {
+          currentOutCardTextEl = targetEl;
+        }
+        transcripts.push({ time: timeStr, label: isInput ? "원문" : "통역", el: targetEl });
       } else {
-        currentCardTextEl.textContent += textChunk;
+        targetEl.textContent += textChunk;
       }
       feed.scrollTop = feed.scrollHeight;
     }
@@ -554,10 +615,11 @@ ${customGlossary}`;
                 responseModalities: ["AUDIO"],
                 speechConfig: {
                   voiceConfig: {
-                    prebuiltVoiceConfig: { voiceName: "Aoede" }
+                    prebuiltVoiceConfig: { voiceName: "Puck" }
                   }
                 }
               },
+              inputAudioTranscription: {},
               outputAudioTranscription: {},
               systemInstruction: {
                 parts: [{ text: buildSystemPrompt() }]
@@ -566,15 +628,28 @@ ${customGlossary}`;
           };
           ws.send(JSON.stringify(setupMsg));
 
-          // 마이크 오디오 캡처 준비 (setupComplete 이후 전송 시작)
           const sourceNode = audioCtx.createMediaStreamSource(micStream);
           scriptProcessor = audioCtx.createScriptProcessor(4096, 1, 1);
+          silentGain = audioCtx.createGain();
+          silentGain.gain.value = 0;
 
           scriptProcessor.onaudioprocess = (e) => {
-            if (!isSessionActive || !isSetupComplete || isModelSpeaking || isMutedByUser) return;
-            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            if (!isSessionActive) return;
 
             const inputFloat32 = e.inputBuffer.getChannelData(0);
+
+            // 마이크 입력 레벨 게이지 계산 (RMS)
+            let sum = 0;
+            for (let i = 0; i < inputFloat32.length; i++) {
+              sum += inputFloat32[i] * inputFloat32[i];
+            }
+            const rms = Math.sqrt(sum / inputFloat32.length);
+            const levelPct = Math.min(100, Math.round(rms * 500));
+            micMeterFill.style.width = (isMutedByUser ? 0 : levelPct) + "%";
+
+            if (!isSetupComplete || isModelSpeaking || isMutedByUser) return;
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
             const pcmBuffer = downsampleAndConvertToPCM16(inputFloat32, audioCtx.sampleRate, 16000);
             ws.send(JSON.stringify({
               realtimeInput: {
@@ -587,10 +662,12 @@ ${customGlossary}`;
           };
 
           sourceNode.connect(scriptProcessor);
-          scriptProcessor.connect(audioCtx.destination);
+          scriptProcessor.connect(silentGain);
+          silentGain.connect(audioCtx.destination);
 
           isSessionActive = true;
           isMutedByUser = false;
+          micMeterWrap.classList.add("active");
           btnToggle.textContent = "⏹ 회의 통역 종료";
           btnToggle.classList.add("stop");
           btnMute.style.display = "flex";
@@ -603,6 +680,11 @@ ${customGlossary}`;
             const rawText = event.data instanceof Blob ? await event.data.text() : event.data;
             const data = JSON.parse(rawText);
 
+            if (data.error) {
+              stopSession("서버 오류: " + (data.error.message || JSON.stringify(data.error)));
+              return;
+            }
+
             if (data.setupComplete) {
               isSetupComplete = true;
               updateStatus("listening", "듣는 중... (한국어 / 폴란드어)");
@@ -612,14 +694,19 @@ ${customGlossary}`;
             const serverContent = data.serverContent;
             if (!serverContent) return;
 
+            if (serverContent.inputTranscription && serverContent.inputTranscription.text) {
+              appendTranscript("input", serverContent.inputTranscription.text);
+            }
+
             if (serverContent.outputTranscription && serverContent.outputTranscription.text) {
-              appendTranscript(serverContent.outputTranscription.text);
+              currentInCardTextEl = null;
+              appendTranscript("output", serverContent.outputTranscription.text);
             }
 
             if (serverContent.modelTurn && Array.isArray(serverContent.modelTurn.parts)) {
               for (const part of serverContent.modelTurn.parts) {
                 if (part.text && !serverContent.outputTranscription) {
-                  appendTranscript(part.text);
+                  appendTranscript("output", part.text);
                 }
                 if (part.inlineData && part.inlineData.mimeType?.startsWith("audio/pcm")) {
                   playPcm24kChunk(part.inlineData.data);
@@ -628,7 +715,8 @@ ${customGlossary}`;
             }
 
             if (serverContent.turnComplete) {
-              currentCardTextEl = null;
+              currentOutCardTextEl = null;
+              currentInCardTextEl = null;
             }
           } catch (err) {
             console.error("응답 처리 오류:", err);
@@ -654,12 +742,20 @@ ${customGlossary}`;
       isSessionActive = false;
       isSetupComplete = false;
       isModelSpeaking = false;
-      currentCardTextEl = null;
+      currentOutCardTextEl = null;
+      currentInCardTextEl = null;
       clearTimeout(speakingResetTimer);
+
+      micMeterWrap.classList.remove("active");
+      micMeterFill.style.width = "0%";
 
       if (scriptProcessor) {
         scriptProcessor.disconnect();
         scriptProcessor = null;
+      }
+      if (silentGain) {
+        silentGain.disconnect();
+        silentGain = null;
       }
       if (micStream) {
         micStream.getTracks().forEach(t => t.stop());
@@ -705,14 +801,15 @@ ${customGlossary}`;
         showToast("복사할 자막이 없습니다.");
         return;
       }
-      const text = transcripts.map(t => `[${t.time}] ${t.el.textContent.trim()}`).join("\n");
+      const text = transcripts.map(t => `[${t.time}] (${t.label}) ${t.el.textContent.trim()}`).join("\n");
       await navigator.clipboard.writeText(text);
       showToast("전체 통역 자막이 복사되었습니다.");
     });
 
     document.getElementById("btnClear").addEventListener("click", () => {
       transcripts.length = 0;
-      currentCardTextEl = null;
+      currentOutCardTextEl = null;
+      currentInCardTextEl = null;
       feed.querySelectorAll(".card").forEach(c => c.remove());
       emptyState.style.display = "block";
     });
