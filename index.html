@@ -71,6 +71,32 @@
     }
     .icon-btn:active { background: rgba(255,255,255,0.28); }
 
+    /* Mode Selector Bar */
+    .mode-bar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 8px 12px;
+      display: flex;
+      gap: 6px;
+    }
+    .mode-btn {
+      flex: 1;
+      border: 1px solid var(--border);
+      background: #f8fafc;
+      color: #475569;
+      padding: 8px 6px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .mode-btn.active {
+      background: var(--primary);
+      color: #fff;
+      border-color: var(--primary);
+    }
+
     /* Status Banner */
     .status-bar {
       padding: 10px 16px;
@@ -317,6 +343,12 @@
     </div>
   </header>
 
+  <div class="mode-bar" id="modeBar">
+    <button class="mode-btn active" data-mode="ko2pl">🇰🇷 한국어 → 🇵🇱 폴란드어</button>
+    <button class="mode-btn" data-mode="pl2ko">🇵🇱 폴란드어 → 🇰🇷 한국어</button>
+    <button class="mode-btn" data-mode="auto">🔄 양방향 자동</button>
+  </div>
+
   <div class="status-bar" id="statusBar">
     <div class="status-left">
       <span class="pulse-dot"></span>
@@ -334,8 +366,8 @@
     <div class="empty-state" id="emptyState">
       <div class="icon">🎙️</div>
       <div>
-        한국어 또는 폴란드어로 말씀하시면<br />
-        상대 언어로 실시간 자막과 음성이 출력됩니다.
+        통역 방향을 선택한 뒤 시작을 누르세요.<br />
+        <strong>단방향 모드</strong>는 번역 전용 모델로 질문에 대답하지 않고 100% 통역만 수행합니다.
       </div>
     </div>
   </main>
@@ -399,6 +431,7 @@
 
     let apiKey = localStorage.getItem("sap_interp_api_key") || "";
     let customGlossary = localStorage.getItem("sap_interp_glossary") || DEFAULT_GLOSSARY;
+    let currentMode = localStorage.getItem("sap_interp_mode") || "ko2pl";
 
     let ws = null;
     let audioCtx = null;
@@ -427,6 +460,14 @@
     const settingsModal = document.getElementById("settingsModal");
     const apiKeyInput = document.getElementById("apiKeyInput");
     const glossaryInput = document.getElementById("glossaryInput");
+    const modeButtons = document.querySelectorAll(".mode-btn");
+
+    function syncModeButtons() {
+      modeButtons.forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.mode === currentMode);
+      });
+    }
+    syncModeButtons();
 
     function showToast(msg) {
       const el = document.getElementById("toast");
@@ -440,19 +481,79 @@
       statusText.textContent = text;
     }
 
-    function buildSystemPrompt() {
-      return `You are a real-time bidirectional conference interpreter between Korean (한국어) and Polish (Polski), specialized in SAP ERP (S/4HANA FI/CO/TR/MM/SD), corporate finance, and Polish tax/statutory compliance.
+    function getListeningText() {
+      if (currentMode === "ko2pl") return "듣는 중... (한국어 → 폴란드어)";
+      if (currentMode === "pl2ko") return "듣는 중... (폴란드어 → 한국어)";
+      return "듣는 중... (양방향 자동: 한국어 ↔ 폴란드어)";
+    }
 
-[CORE RULES]
-1. Detect the spoken language automatically:
-   - When you hear Korean -> Immediately speak and output the translation in natural, professional business Polish.
-   - When you hear Polish -> Immediately speak and output the translation in natural, polite corporate Korean (해요체/하십시오체).
-2. Output ONLY the translated speech and text. Never add conversational filler like "Here is the translation" or "Sure".
-3. Preserve SAP T-codes, technical identifiers, and standard acronyms (e.g., KSeF, MPP, Split Payment, JPK_V7M, WHT, F-53, FB60, MIRO, BSEG, ACDOCA) accurately.
-4. Silently infer SAP/finance terms even if speech recognition slightly mishears acronyms (e.g., "케이세프" -> KSeF, "비세그" -> BSEG).
+    function buildSetupMessage() {
+      // 단방향 모드: 번역 전용 모델 (gemini-4-live-translate) 사용 -> 질문에 대답하지 않고 100% 통역만 수행
+      if (currentMode === "ko2pl" || currentMode === "pl2ko") {
+        const targetLang = currentMode === "ko2pl" ? "pl" : "ko";
+        const sourceLangHint = currentMode === "ko2pl" ? ["ko-KR"] : ["pl-PL"];
+        const directionText = currentMode === "ko2pl"
+          ? "Translate spoken Korean into natural, professional business Polish."
+          : "Translate spoken Polish into natural, polite corporate Korean (해요체/하십시오체).";
 
-[COMPANY & DOMAIN GLOSSARY]
-${customGlossary}`;
+        return {
+          setup: {
+            model: "models/gemini-4-live-translate",
+            generationConfig: {
+              responseModalities: ["AUDIO"],
+              translationConfig: {
+                targetLanguageCode: targetLang,
+                echoTargetLanguage: false
+              }
+            },
+            inputAudioTranscription: {
+              languageCodes: sourceLangHint
+            },
+            outputAudioTranscription: {},
+            systemInstruction: {
+              parts: [{
+                text: `${directionText} Preserve SAP ERP terms, T-codes, and acronyms accurately (KSeF, MPP, Split Payment, JPK_V7M, WHT, BSEG, ACDOCA). Glossary: ${customGlossary}`
+              }]
+            }
+          }
+        };
+      }
+
+      // 양방향 자동 모드: 범용 Live 모델 (gemini-4-live) + 엄격한 비대화형(통역 전용) 프롬프트
+      return {
+        setup: {
+          model: "models/gemini-4-live",
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: "Puck" }
+              }
+            }
+          },
+          inputAudioTranscription: {
+            languageCodes: ["ko-KR", "pl-PL"]
+          },
+          outputAudioTranscription: {},
+          systemInstruction: {
+            parts: [{
+              text: `You are a strict, passive real-time conference interpreter between Korean (한국어) and Polish (Polski), specialized in SAP ERP (S/4HANA FI/CO/TR/MM/SD) and Polish tax compliance.
+
+[CRITICAL ANTI-ASSISTANT RULES]
+1. You are NOT an AI assistant. NEVER answer questions, NEVER chat, and NEVER respond as yourself (e.g., never say "I don't have a name" or "저는 이름이 없어요").
+2. If the speaker asks a question (e.g., "이름이 뭐예요?", "What's your name?", "오늘 마감 언제예요?"), DO NOT ANSWER IT — translate the question itself into the other language.
+3. Language rules:
+   - Korean input -> Speak ONLY the Polish translation.
+   - Polish input -> Speak ONLY the Korean translation (polite 해요체).
+   - Output ONLY the translated text/speech with zero commentary or filler.
+4. Preserve SAP T-codes and acronyms (KSeF, MPP, Split Payment, JPK_V7M, WHT, F-53, FB60, MIRO, BSEG, ACDOCA).
+
+[GLOSSARY]
+${customGlossary}`
+            }]
+          }
+        }
+      };
     }
 
     // 3. 오디오 변환 유틸리티 (Float32 <-> Int16 PCM & Base64)
@@ -537,7 +638,7 @@ ${customGlossary}`;
       speakingResetTimer = setTimeout(() => {
         isModelSpeaking = false;
         if (isSessionActive && !isMutedByUser) {
-          updateStatus("listening", "듣는 중... (한국어 / 폴란드어)");
+          updateStatus("listening", getListeningText());
         }
       }, remainingMs);
     }
@@ -608,25 +709,7 @@ ${customGlossary}`;
 
         ws.onopen = () => {
           isSetupComplete = false;
-          const setupMsg = {
-            setup: {
-              model: "models/gemini-4-live",
-              generationConfig: {
-                responseModalities: ["AUDIO"],
-                speechConfig: {
-                  voiceConfig: {
-                    prebuiltVoiceConfig: { voiceName: "Puck" }
-                  }
-                }
-              },
-              inputAudioTranscription: {},
-              outputAudioTranscription: {},
-              systemInstruction: {
-                parts: [{ text: buildSystemPrompt() }]
-              }
-            }
-          };
-          ws.send(JSON.stringify(setupMsg));
+          ws.send(JSON.stringify(buildSetupMessage()));
 
           const sourceNode = audioCtx.createMediaStreamSource(micStream);
           scriptProcessor = audioCtx.createScriptProcessor(4096, 1, 1);
@@ -638,7 +721,6 @@ ${customGlossary}`;
 
             const inputFloat32 = e.inputBuffer.getChannelData(0);
 
-            // 마이크 입력 레벨 게이지 계산 (RMS)
             let sum = 0;
             for (let i = 0; i < inputFloat32.length; i++) {
               sum += inputFloat32[i] * inputFloat32[i];
@@ -687,7 +769,7 @@ ${customGlossary}`;
 
             if (data.setupComplete) {
               isSetupComplete = true;
-              updateStatus("listening", "듣는 중... (한국어 / 폴란드어)");
+              updateStatus("listening", getListeningText());
               return;
             }
 
@@ -778,6 +860,21 @@ ${customGlossary}`;
     }
 
     // 7. 이벤트 바인딩
+    modeButtons.forEach(btn => {
+      btn.addEventListener("click", () => {
+        const nextMode = btn.dataset.mode;
+        if (nextMode === currentMode) return;
+        currentMode = nextMode;
+        localStorage.setItem("sap_interp_mode", currentMode);
+        syncModeButtons();
+
+        if (isSessionActive) {
+          stopSession();
+          startSession();
+        }
+      });
+    });
+
     btnToggle.addEventListener("click", () => {
       if (isSessionActive) stopSession();
       else startSession();
@@ -792,7 +889,7 @@ ${customGlossary}`;
       } else {
         btnMute.classList.remove("active-mute");
         btnMute.textContent = "🔇 잠시 음소거";
-        updateStatus("listening", "듣는 중... (한국어 / 폴란드어)");
+        updateStatus("listening", getListeningText());
       }
     });
 
