@@ -49,27 +49,33 @@
       z-index: 10;
     }
     header h1 {
-      font-size: 17px;
+      font-size: 16px;
       font-weight: 700;
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
+      white-space: nowrap;
     }
     .header-actions {
       display: flex;
-      gap: 8px;
+      gap: 6px;
     }
     .icon-btn {
       background: rgba(255,255,255,0.15);
       border: none;
       color: #fff;
-      padding: 7px 10px;
+      padding: 7px 9px;
       border-radius: 8px;
-      font-size: 13px;
+      font-size: 12px;
       font-weight: 600;
       cursor: pointer;
+      white-space: nowrap;
     }
     .icon-btn:active { background: rgba(255,255,255,0.28); }
+    .icon-btn.speaker-off {
+      background: rgba(254, 226, 226, 0.28);
+      color: #fecaca;
+    }
 
     /* Mode Selector Bar */
     .mode-bar {
@@ -117,7 +123,6 @@
       min-width: 0;
     }
     .status-bar.listening { background: var(--success-bg); color: var(--success-text); }
-    .status-bar.speaking  { background: var(--warn-bg); color: var(--warn-text); }
     .status-bar.muted     { background: var(--mute-bg); color: var(--mute-text); }
 
     .pulse-dot {
@@ -335,11 +340,12 @@
 <body>
 
   <header>
-    <h1>🌐 SAP 한-폴 실시간 통역</h1>
+    <h1>🌐 SAP 한-폴 통역</h1>
     <div class="header-actions">
+      <button class="icon-btn" id="btnSpeaker" title="통역 음성 재생 켜기/끄기">🔊 음성 켜짐</button>
       <button class="icon-btn" id="btnCopy" title="전체 자막 복사">📋 복사</button>
-      <button class="icon-btn" id="btnClear" title="자막 지우기">🗑️ 지우기</button>
-      <button class="icon-btn" id="btnSettings" title="API 키 및 용어집 설정">⚙️ 설정</button>
+      <button class="icon-btn" id="btnClear" title="자막 지우기">🗑️</button>
+      <button class="icon-btn" id="btnSettings" title="API 키 및 용어집 설정">⚙️</button>
     </div>
   </header>
 
@@ -366,8 +372,9 @@
     <div class="empty-state" id="emptyState">
       <div class="icon">🎙️</div>
       <div>
-        통역 방향을 선택한 뒤 시작을 누르세요.<br />
-        <strong>단방향 모드</strong>는 번역 전용 모델로 질문에 대답하지 않고 100% 통역만 수행합니다.
+        통역 중에도 마이크가 차단되지 않고<br />
+        <strong>발생하는 모든 말을 연속으로 동시통역</strong>합니다.<br />
+        <small style="display:block;margin-top:8px;">(스피커 에코가 신경 쓰이면 이어폰을 사용하거나 상단 🔊 버튼으로 자막만 켜세요)</small>
       </div>
     </div>
   </main>
@@ -432,6 +439,7 @@
     let apiKey = localStorage.getItem("sap_interp_api_key") || "";
     let customGlossary = localStorage.getItem("sap_interp_glossary") || DEFAULT_GLOSSARY;
     let currentMode = localStorage.getItem("sap_interp_mode") || "ko2pl";
+    let isSpeakerEnabled = localStorage.getItem("sap_interp_speaker") !== "off";
 
     let ws = null;
     let audioCtx = null;
@@ -440,10 +448,8 @@
     let silentGain = null;
     let isSessionActive = false;
     let isSetupComplete = false;
-    let isModelSpeaking = false;
     let isMutedByUser = false;
     let nextPlayTime = 0;
-    let speakingResetTimer = null;
     let currentOutCardTextEl = null;
     let currentInCardTextEl = null;
     const transcripts = [];
@@ -457,6 +463,7 @@
     const emptyState = document.getElementById("emptyState");
     const btnToggle = document.getElementById("btnToggle");
     const btnMute = document.getElementById("btnMute");
+    const btnSpeaker = document.getElementById("btnSpeaker");
     const settingsModal = document.getElementById("settingsModal");
     const apiKeyInput = document.getElementById("apiKeyInput");
     const glossaryInput = document.getElementById("glossaryInput");
@@ -468,6 +475,17 @@
       });
     }
     syncModeButtons();
+
+    function syncSpeakerButton() {
+      if (isSpeakerEnabled) {
+        btnSpeaker.textContent = "🔊 음성 켜짐";
+        btnSpeaker.classList.remove("speaker-off");
+      } else {
+        btnSpeaker.textContent = "🔇 자막만";
+        btnSpeaker.classList.add("speaker-off");
+      }
+    }
+    syncSpeakerButton();
 
     function showToast(msg) {
       const el = document.getElementById("toast");
@@ -482,19 +500,19 @@
     }
 
     function getListeningText() {
-      if (currentMode === "ko2pl") return "듣는 중... (한국어 → 폴란드어)";
-      if (currentMode === "pl2ko") return "듣는 중... (폴란드어 → 한국어)";
-      return "듣는 중... (양방향 자동: 한국어 ↔ 폴란드어)";
+      if (currentMode === "ko2pl") return "연속 통역 중 (한국어 → 폴란드어)";
+      if (currentMode === "pl2ko") return "연속 통역 중 (폴란드어 → 한국어)";
+      return "연속 통역 중 (양방향: 한국어 ↔ 폴란드어)";
     }
 
     function buildSetupMessage() {
-      // 단방향 모드: 번역 전용 모델 (gemini-4-live-translate) 사용 -> 질문에 대답하지 않고 100% 통역만 수행
+      // 단방향 모드: 번역 전용 모델 (gemini-4-live-translate) + 끊김 없는 연속 스트리밍(NO_INTERRUPTION)
       if (currentMode === "ko2pl" || currentMode === "pl2ko") {
         const targetLang = currentMode === "ko2pl" ? "pl" : "ko";
         const sourceLangHint = currentMode === "ko2pl" ? ["ko-KR"] : ["pl-PL"];
         const directionText = currentMode === "ko2pl"
-          ? "Translate spoken Korean into natural, professional business Polish."
-          : "Translate spoken Polish into natural, polite corporate Korean (해요체/하십시오체).";
+          ? "Translate all spoken Korean continuously into natural, professional business Polish without skipping anything."
+          : "Translate all spoken Polish continuously into natural, polite corporate Korean (해요체/하십시오체) without skipping anything.";
 
         return {
           setup: {
@@ -505,6 +523,12 @@
                 targetLanguageCode: targetLang,
                 echoTargetLanguage: false
               }
+            },
+            realtimeInputConfig: {
+              activityHandling: "NO_INTERRUPTION"
+            },
+            contextWindowCompression: {
+              slidingWindow: {}
             },
             inputAudioTranscription: {
               languageCodes: sourceLangHint
@@ -519,7 +543,7 @@
         };
       }
 
-      // 양방향 자동 모드: 범용 Live 모델 (gemini-4-live) + 엄격한 비대화형(통역 전용) 프롬프트
+      // 양방향 자동 모드: 범용 Live 모델 (gemini-4-live) + NO_INTERRUPTION + 비대화형 통역 전용 지침
       return {
         setup: {
           model: "models/gemini-4-live",
@@ -531,6 +555,12 @@
               }
             }
           },
+          realtimeInputConfig: {
+            activityHandling: "NO_INTERRUPTION"
+          },
+          contextWindowCompression: {
+            slidingWindow: {}
+          },
           inputAudioTranscription: {
             languageCodes: ["ko-KR", "pl-PL"]
           },
@@ -540,9 +570,9 @@
               text: `You are a strict, passive real-time conference interpreter between Korean (한국어) and Polish (Polski), specialized in SAP ERP (S/4HANA FI/CO/TR/MM/SD) and Polish tax compliance.
 
 [CRITICAL ANTI-ASSISTANT RULES]
-1. You are NOT an AI assistant. NEVER answer questions, NEVER chat, and NEVER respond as yourself (e.g., never say "I don't have a name" or "저는 이름이 없어요").
-2. If the speaker asks a question (e.g., "이름이 뭐예요?", "What's your name?", "오늘 마감 언제예요?"), DO NOT ANSWER IT — translate the question itself into the other language.
-3. Language rules:
+1. You are NOT an AI assistant. NEVER answer questions, NEVER chat, and NEVER respond as yourself.
+2. If the speaker asks a question, DO NOT ANSWER IT — translate the question itself into the other language.
+3. Translate EVERY utterance completely without skipping.
    - Korean input -> Speak ONLY the Polish translation.
    - Polish input -> Speak ONLY the Korean translation (polite 해요체).
    - Output ONLY the translated text/speech with zero commentary or filler.
@@ -606,9 +636,9 @@ ${customGlossary}`
       return bytes;
     }
 
-    // 4. 24kHz PCM 스피커 재생 + 에코 방지 게이트
+    // 4. 24kHz PCM 스피커 재생 (마이크 차단 없는 Full-Duplex)
     function playPcm24kChunk(base64Data) {
-      if (!audioCtx) return;
+      if (!audioCtx || !isSpeakerEnabled) return;
       const pcmBytes = base64ToUint8Array(base64Data);
       const dataView = new DataView(pcmBytes.buffer);
       const sampleCount = pcmBytes.length / 2;
@@ -629,18 +659,6 @@ ${customGlossary}`
       if (nextPlayTime < now) nextPlayTime = now;
       source.start(nextPlayTime);
       nextPlayTime += audioBuffer.duration;
-
-      isModelSpeaking = true;
-      updateStatus("speaking", "통역 음성 출력 중... (마이크 일시 차단)");
-
-      clearTimeout(speakingResetTimer);
-      const remainingMs = Math.max(0, (nextPlayTime - audioCtx.currentTime) * 1000) + 400;
-      speakingResetTimer = setTimeout(() => {
-        isModelSpeaking = false;
-        if (isSessionActive && !isMutedByUser) {
-          updateStatus("listening", getListeningText());
-        }
-      }, remainingMs);
     }
 
     // 5. 실시간 자막 카드 렌더링 (원문 + 통역문)
@@ -659,7 +677,7 @@ ${customGlossary}`
         card.className = isInput ? "card input-card" : "card";
         card.innerHTML = `
           <div class="card-meta">
-            <span class="card-tag">${isInput ? "🎙️ 내 음성 인식" : "🌐 통역 자막"}</span>
+            <span class="card-tag">${isInput ? "🎙️ 원문 인식" : "🌐 통역 자막"}</span>
             <span class="card-time">${timeStr}</span>
           </div>
           <div class="card-text"></div>
@@ -729,7 +747,8 @@ ${customGlossary}`
             const levelPct = Math.min(100, Math.round(rms * 500));
             micMeterFill.style.width = (isMutedByUser ? 0 : levelPct) + "%";
 
-            if (!isSetupComplete || isModelSpeaking || isMutedByUser) return;
+            // 통역 음성 출력 중에도 마이크를 차단하지 않고 계속 전송 (Full-Duplex)
+            if (!isSetupComplete || isMutedByUser) return;
             if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
             const pcmBuffer = downsampleAndConvertToPCM16(inputFloat32, audioCtx.sampleRate, 16000);
@@ -823,10 +842,8 @@ ${customGlossary}`
     function stopSession(errorMsg) {
       isSessionActive = false;
       isSetupComplete = false;
-      isModelSpeaking = false;
       currentOutCardTextEl = null;
       currentInCardTextEl = null;
-      clearTimeout(speakingResetTimer);
 
       micMeterWrap.classList.remove("active");
       micMeterFill.style.width = "0%";
@@ -860,6 +877,13 @@ ${customGlossary}`
     }
 
     // 7. 이벤트 바인딩
+    btnSpeaker.addEventListener("click", () => {
+      isSpeakerEnabled = !isSpeakerEnabled;
+      localStorage.setItem("sap_interp_speaker", isSpeakerEnabled ? "on" : "off");
+      syncSpeakerButton();
+      showToast(isSpeakerEnabled ? "통역 음성 출력을 켰습니다." : "자막 전용 모드(음성 끔)로 전환했습니다.");
+    });
+
     modeButtons.forEach(btn => {
       btn.addEventListener("click", () => {
         const nextMode = btn.dataset.mode;
