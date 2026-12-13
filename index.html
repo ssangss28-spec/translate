@@ -350,8 +350,8 @@
   </header>
 
   <div class="mode-bar" id="modeBar">
-    <button class="mode-btn active" data-mode="ko2pl">🇰🇷 한국어 → 🇵🇱 폴란드어</button>
-    <button class="mode-btn" data-mode="pl2ko">🇵🇱 폴란드어 → 🇰🇷 한국어</button>
+    <button class="mode-btn active" data-mode="ko2pl">🇰🇷 한(+영) → 🇵🇱 폴</button>
+    <button class="mode-btn" data-mode="pl2ko">🇵🇱 폴(+영) → 🇰🇷 한</button>
     <button class="mode-btn" data-mode="auto">🔄 양방향 자동</button>
   </div>
 
@@ -372,9 +372,8 @@
     <div class="empty-state" id="emptyState">
       <div class="icon">🎙️</div>
       <div>
-        통역 중에도 마이크가 차단되지 않고<br />
-        <strong>발생하는 모든 말을 연속으로 동시통역</strong>합니다.<br />
-        <small style="display:block;margin-top:8px;">(스피커 에코가 신경 쓰이면 이어폰을 사용하거나 상단 🔊 버튼으로 자막만 켜세요)</small>
+        문장이 끝날 때까지 기다렸다가 <strong>문맥과 SAP 용어집을 반영해 자연스럽게 통역</strong>합니다.<br />
+        한국어·폴란드어에 영어를 섞어 말해도 함께 인식합니다.
       </div>
     </div>
   </main>
@@ -500,50 +499,29 @@
     }
 
     function getListeningText() {
-      if (currentMode === "ko2pl") return "연속 통역 중 (한국어 → 폴란드어)";
-      if (currentMode === "pl2ko") return "연속 통역 중 (폴란드어 → 한국어)";
-      return "연속 통역 중 (양방향: 한국어 ↔ 폴란드어)";
+      if (currentMode === "ko2pl") return "문맥 통역 중 (한국어/영어 → 폴란드어)";
+      if (currentMode === "pl2ko") return "문맥 통역 중 (폴란드어/영어 → 한국어)";
+      return "양방향 문맥 통역 중 (한국어 ↔ 폴란드어)";
     }
 
     function buildSetupMessage() {
-      // 단방향 모드: 번역 전용 모델 (gemini-4-live-translate) + 끊김 없는 연속 스트리밍(NO_INTERRUPTION)
-      if (currentMode === "ko2pl" || currentMode === "pl2ko") {
-        const targetLang = currentMode === "ko2pl" ? "pl" : "ko";
-        const sourceLangHint = currentMode === "ko2pl" ? ["ko-KR"] : ["pl-PL"];
-        const directionText = currentMode === "ko2pl"
-          ? "Translate all spoken Korean continuously into natural, professional business Polish without skipping anything."
-          : "Translate all spoken Polish continuously into natural, polite corporate Korean (해요체/하십시오체) without skipping anything.";
+      let langHints = ["ko-KR", "pl-PL", "en-US"];
+      let directionRule = `
+- When the speaker speaks Korean (even with English SAP/business words mixed in) -> Translate the full meaning into natural, professional business Polish.
+- When the speaker speaks Polish (even with English SAP/business words mixed in) -> Translate the full meaning into natural, polite corporate Korean (해요체/하십시오체).`;
 
-        return {
-          setup: {
-            model: "models/gemini-4-live-translate",
-            generationConfig: {
-              responseModalities: ["AUDIO"],
-              translationConfig: {
-                targetLanguageCode: targetLang,
-                echoTargetLanguage: false
-              }
-            },
-            realtimeInputConfig: {
-              activityHandling: "NO_INTERRUPTION"
-            },
-            contextWindowCompression: {
-              slidingWindow: {}
-            },
-            inputAudioTranscription: {
-              languageCodes: sourceLangHint
-            },
-            outputAudioTranscription: {},
-            systemInstruction: {
-              parts: [{
-                text: `${directionText} Preserve SAP ERP terms, T-codes, and acronyms accurately (KSeF, MPP, Split Payment, JPK_V7M, WHT, BSEG, ACDOCA). Glossary: ${customGlossary}`
-              }]
-            }
-          }
-        };
+      if (currentMode === "ko2pl") {
+        langHints = ["ko-KR", "en-US"];
+        directionRule = `
+- The speaker speaks Korean (often mixing English SAP/business terms like Clearing, Posting, Open Item, KSeF, Interface, Batch).
+- ALWAYS translate the entire utterance into natural, professional business Polish. NEVER reply in Korean or English.`;
+      } else if (currentMode === "pl2ko") {
+        langHints = ["pl-PL", "en-US"];
+        directionRule = `
+- The speaker speaks Polish (often mixing English SAP/business terms like Clearing, Posting, Open Item, KSeF, Interface, Batch).
+- ALWAYS translate the entire utterance into natural, polite corporate Korean (해요체/하십시오체). NEVER reply in Polish or English.`;
       }
 
-      // 양방향 자동 모드: 범용 Live 모델 (gemini-4-live) + NO_INTERRUPTION + 비대화형 통역 전용 지침
       return {
         setup: {
           model: "models/gemini-4-live",
@@ -556,29 +534,33 @@
             }
           },
           realtimeInputConfig: {
+            automaticActivityDetection: {
+              startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
+              endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+              prefixPaddingMs: 300,
+              silenceDurationMs: 1200
+            },
             activityHandling: "NO_INTERRUPTION"
           },
           contextWindowCompression: {
             slidingWindow: {}
           },
           inputAudioTranscription: {
-            languageCodes: ["ko-KR", "pl-PL"]
+            languageCodes: langHints,
+            mode: "SMART"
           },
           outputAudioTranscription: {},
           systemInstruction: {
             parts: [{
-              text: `You are a strict, passive real-time conference interpreter between Korean (한국어) and Polish (Polski), specialized in SAP ERP (S/4HANA FI/CO/TR/MM/SD) and Polish tax compliance.
+              text: `You are an expert SAP ERP (S/4HANA FI/CO/TR/MM/SD) and Polish tax compliance simultaneous interpreter between Korean and Polish.
 
-[CRITICAL ANTI-ASSISTANT RULES]
-1. You are NOT an AI assistant. NEVER answer questions, NEVER chat, and NEVER respond as yourself.
-2. If the speaker asks a question, DO NOT ANSWER IT — translate the question itself into the other language.
-3. Translate EVERY utterance completely without skipping.
-   - Korean input -> Speak ONLY the Polish translation.
-   - Polish input -> Speak ONLY the Korean translation (polite 해요체).
-   - Output ONLY the translated text/speech with zero commentary or filler.
-4. Preserve SAP T-codes and acronyms (KSeF, MPP, Split Payment, JPK_V7M, WHT, F-53, FB60, MIRO, BSEG, ACDOCA).
+[CRITICAL RULES]
+1. NEVER act as a conversational assistant. NEVER answer questions, NEVER greet, and NEVER add explanations. Translate ONLY what the speaker said.
+2. CONTEXTUAL SPEECH CORRECTION: Speech recognition may mishear Korean, Polish, or mixed English SAP terms phonetically (e.g., "케이세프" -> KSeF, "비세그" -> BSEG, "클리어링" -> Clearing/반제, "포스팅" -> Posting/전기, "스토리노/스토르노" -> Storno/역분개). Infer the intended SAP/finance meaning from full-sentence context and translate naturally.
+3. MIXED ENGLISH HANDLING: Speakers frequently mix English business/SAP words into Korean or Polish sentences. Understand the mixed English seamlessly and produce a fluent translation in the target language.
+4. TRANSLATION DIRECTION:${directionRule}
 
-[GLOSSARY]
+[COMPANY & SAP GLOSSARY]
 ${customGlossary}`
             }]
           }
@@ -747,7 +729,6 @@ ${customGlossary}`
             const levelPct = Math.min(100, Math.round(rms * 500));
             micMeterFill.style.width = (isMutedByUser ? 0 : levelPct) + "%";
 
-            // 통역 음성 출력 중에도 마이크를 차단하지 않고 계속 전송 (Full-Duplex)
             if (!isSetupComplete || isMutedByUser) return;
             if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
